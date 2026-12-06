@@ -1,0 +1,161 @@
+#!/bin/bash
+# ts-state —— 判定当前是否处于「企业网络 / aTrust 隧道」上下文
+#
+# 退出码： 0 = CORP_ONLINE（企业上下文，Tailscale / ZeroTier 必须停）
+#          1 = CORP_OFFLINE（非企业上下文，可安全按需使用）
+#
+# 5 重判定依据（任一成立即视为企业上下文，宁可误停，不可漏停）：
+#   1. aTrust 状态机日志末条事件为 OnlineRun / OnlineNetworkAnomaly（含陈旧日志防误判保护）
+#   2. 系统 DNS 指向企业私有解析器（10.x / 172.16-31.x，自动豁免 MagicDNS 与 iPhone 热点）
+#   3. 存在持有 10.x / 172.16-31.x 地址的接口（自动豁免 ZeroTier feth* 与 iPhone 热点）
+#   4. 检测到 aTrust 特征虚拟网卡/路由（2.0.0.1 / 28.0.0.1 / SANGFOR IPv6 ULA / 198.18.0.2/31）
+#   5. 检测到 aTrust GUI 进程已拉起（点开登录界面瞬间提前 5~15 秒触发隔离，实现 0 秒并存）
+#
+# 用法： ts-state          只输出一行结论
+#        ts-state --why    输出结论 + 全部判定依据观测值
+set -u
+
+CONF="$HOME/Library/Application Support/ts-guard/config.conf"
+if [ -f "$CONF" ]; then
+  # shellcheck disable=SC1090
+  . "$CONF"
+fi
+
+: "${LOG_STALE_HOURS:=12}"
+: "${HOME_PREFIXES:=}"
+: "${CORP_EXTRA_PREFIXES:=}"
+: "${CORP_DNS_ROUTES:=}"
+
+ATRUST_LOG_DIR="$HOME/Library/Application Support/aTrust/logs"
+WHY=0
+[ "${1:-}" = "--why" ] && WHY=1
+
+# ---------- 预检：是否为 iPhone 个人热点（172.20.10.0/28，掩码 0xfffffff0） ----------
+ios_hotspot=0
+if ifconfig en0 2>/dev/null | grep -qE 'inet 172\.20\.10\.[0-9]+ netmask 0xfffffff0'; then
+  ios_hotspot=1
+fi
+
+# ---------- 依据 2：系统 DNS ----------
+dns_hit=$(scutil --dns 2>/dev/null \
+  | grep -oE 'nameserver\[[0-9]+\] *: *[0-9a-fA-F:.]+' \
+  | awk -F': ' '{print $NF}' \
+  | grep -vE '^100\.100\.100\.100$|^fd7a:' \
+  | grep -E '^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.)' \
+  | awk -v ios_hs="$ios_hotspot" '{ if (ios_hs == 1 && $0 == "172.20.10.1") next; print }' \
+  | sort -u | tr '\n' ' ')
+dns_hit=$(echo "$dns_hit" | sed 's/ *$//')
+
+# ---------- 依据 3：隧道/内网接口 ----------
+tun_hit=$(ifconfig 2>/dev/null | awk -v ios_hs="$ios_hotspot" '
+  /^[a-zA-Z0-9]+:/ { iface=$1; sub(/:$/, "", iface) }
+  $1 == "inet" && ($2 ~ /^10\./ || $2 ~ /^172\.(1[6-9]|2[0-9]|3[01])\./) {
+    if (iface ~ /^feth/) next
+    if (ios_hs == 1 && iface == "en0" && $2 ~ /^172\.20\.10\./) next
+    print $2
+  }
+' | sort -u | tr '\n' ' ')
+tun_hit=$(echo "$tun_hit" | sed 's/ *$//')
+
+zt_if_info=$(ifconfig 2>/dev/null | awk '
+  /^[a-zA-Z0-9]+:/ { iface=$1; sub(/:$/, "", iface) }
+  iface ~ /^feth/ && $1 == "inet" { print iface"="$2 }
+' | tr '\n' ' ' | sed 's/ *$//')
+
+# ---------- 依据 4：aTrust 特征虚拟接口 / 路由 ----------
+atrust_net_hit=$(
+  {
+    ifconfig 2>/dev/null | grep -oE 'inet (2\.0\.0\.1|28\.0\.0\.1) ' | awk '{print "if:"$2}'
+    ifconfig 2>/dev/null | grep -oE 'inet6 fd53:414e:4746:4f52:[0-9a-f:]+' | awk '{print "if6:sangfor"}'
+    netstat -rn -f inet 2>/dev/null | awk -v extra="$CORP_DNS_ROUTES" '
+      BEGIN {
+        n = split(extra, arr, /[ ,]+/)
+        for (i = 1; i <= n; i++) if (arr[i] != "") watch[arr[i]] = 1
+        watch["198.18.0.2/31"] = 1
+      }
+      $4 ~ /^utun/ && ($1 in watch) { print "rt:"$1"->"$4 }
+    '
+  } | sort -u | tr '\n' ' ' | sed 's/ *$//'
+)
+
+# ---------- 依据 5：aTrust 客户端 GUI 进程提前触发（0 秒并存窗口） ----------
+atrust_ui_hit=""
+if pgrep -x aTrust >/dev/null 2>&1; then
+  atrust_ui_hit="proc:aTrust"
+fi
+
+# ---------- 依据 1：aTrust 状态机日志（带陈旧日志防假阳性保护） ----------
+log_online=0
+log_note=""
+ev=""
+LOG=$(ls -t "$ATRUST_LOG_DIR"/aTrustAgent_plugins_aTrustCore_h_e*.log 2>/dev/null | head -1)
+if [ -n "${LOG:-}" ] && [ -r "$LOG" ]; then
+  ev=$(tail -c 400000 "$LOG" 2>/dev/null \
+        | grep -aoE 'enter(OnlineRun|OnlineNetworkAnomaly|Initial|Recover)' | tail -1)
+  if [ -z "$ev" ]; then
+    ev=$(grep -aoE 'enter(OnlineRun|OnlineNetworkAnomaly|Initial|Recover)' "$LOG" 2>/dev/null | tail -1)
+  fi
+  case "${ev:-}" in
+    enterOnlineRun|enterOnlineNetworkAnomaly)
+      now_ts=$(date +%s)
+      log_mtime=$(stat -f %m "$LOG" 2>/dev/null || echo 0)
+      stale_sec=$((LOG_STALE_HOURS * 3600))
+      if [ $((now_ts - log_mtime)) -le "$stale_sec" ] || [ -n "$atrust_net_hit" ] || [ -n "$atrust_ui_hit" ]; then
+        log_online=1
+      else
+        log_note="（日志超过 ${LOG_STALE_HOURS}h 且无活动隧道/进程，已忽略陈旧状态）"
+      fi
+      ;;
+  esac
+fi
+
+# ---------- 可选：手工钉死的企业网段 ----------
+if [ -n "$CORP_EXTRA_PREFIXES" ]; then
+  for p in $CORP_EXTRA_PREFIXES; do
+    if ifconfig 2>/dev/null | grep -qE "inet $p"; then
+      tun_hit=$(echo "$tun_hit $p*" | sed 's/^ *//;s/ *$//')
+    fi
+  done
+fi
+
+# ---------- 可选：家庭/私人网段前缀白名单 ----------
+if [ -n "$HOME_PREFIXES" ]; then
+  keep=""
+  for ip in $dns_hit; do
+    skip=0
+    for p in $HOME_PREFIXES; do case "$ip" in "$p"*) skip=1 ;; esac; done
+    [ "$skip" = 0 ] && keep="$keep $ip"
+  done
+  dns_hit=$(echo "$keep" | sed 's/^ *//;s/ *$//')
+  keep=""
+  for ip in $tun_hit; do
+    skip=0
+    for p in $HOME_PREFIXES; do case "$ip" in "$p"*) skip=1 ;; esac; done
+    [ "$skip" = 0 ] && keep="$keep $ip"
+  done
+  tun_hit=$(echo "$keep" | sed 's/^ *//;s/ *$//')
+fi
+
+corp=0
+[ "$log_online" = 1 ]    && corp=1
+[ -n "$dns_hit" ]        && corp=1
+[ -n "$tun_hit" ]        && corp=1
+[ -n "$atrust_net_hit" ] && corp=1
+[ -n "$atrust_ui_hit" ]  && corp=1
+
+if [ "$WHY" = 1 ]; then
+  echo "aTrust 状态事件 : ${ev:-（未找到）}  -> log_online=${log_online}${log_note}"
+  echo "私有/企业 DNS   : ${dns_hit:-（无）}"
+  echo "私有/隧道地址   : ${tun_hit:-（无）}"
+  echo "aTrust 特征网口 : ${atrust_net_hit:-（无）}"
+  echo "aTrust 登录界面 : ${atrust_ui_hit:-（未启动）}"
+  [ "$ios_hotspot" = 1 ] && echo "已豁免非企业项  : iPhone 热点 en0 (172.20.10.0/28)"
+  [ -n "${zt_if_info:-}" ] && echo "已豁免非企业项  : ZeroTier 虚拟网卡 (${zt_if_info})"
+  echo -n "结论            : "
+fi
+
+if [ "$corp" = 1 ]; then
+  echo "CORP_ONLINE"; exit 0
+else
+  echo "CORP_OFFLINE"; exit 1
+fi

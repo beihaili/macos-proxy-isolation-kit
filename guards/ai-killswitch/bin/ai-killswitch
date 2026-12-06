@@ -1,0 +1,188 @@
+#!/bin/bash
+# ai-killswitch —— Clash 断线 AI 桌面应用硬熔断守卫
+#
+# 目的：填补「Clash Verge 意外退出/崩溃后，桌面 AI 应用回退直连暴露本机 IP」的最后一道防线。
+#
+# 特性：
+#   - 纯用户态、零 sudo、不修改系统路由或 pf 防火墙
+#   - 纯本地 TCP 探测 127.0.0.1:7897，不发任何外网流量
+#   - 支持 30 秒 TTL 维护锁（maintenance.lock），与 clash-watchdog / net-mode.sh 协作不误杀
+#   - 连续 FAIL_THRESHOLD 次不通才触发，触发后关闭受监控 AI 应用并弹窗告警
+#
+# 用法：
+#   ai-killswitch --loop        前台常驻（LaunchAgent 使用）
+#   ai-killswitch --status      查看当前保护状态与运行中的受保护应用
+#   ai-killswitch --dry-run     演练一次（只报告，不真正关闭应用）
+#   ai-killswitch --test-notify 发一条测试通知验证弹窗权限
+set -u
+
+STATE_DIR="$HOME/Library/Application Support/ai-killswitch"
+CONF="$STATE_DIR/config.conf"
+LOG="$HOME/Library/Logs/ai-killswitch/guard.log"
+TRIP_FILE="$STATE_DIR/tripped"
+ALERTED_FILE="$STATE_DIR/alerted"
+MAINT_LOCK="$STATE_DIR/maintenance.lock"
+mkdir -p "$STATE_DIR" "$(dirname "$LOG")"
+
+in_maintenance() {
+  [ -f "$MAINT_LOCK" ] || return 1
+  local now mtime
+  now=$(date +%s)
+  mtime=$(stat -f %m "$MAINT_LOCK" 2>/dev/null || echo 0)
+  [ $((now - mtime)) -le 30 ]
+}
+
+load_conf() {
+  INTERVAL=1
+  FAIL_THRESHOLD=10
+  PROXY_HOST=127.0.0.1
+  PROXY_PORT=7897
+  KILL_ON_DOWN=1
+  WATCH_APPS="Claude|ChatGPT|ChatGPT Classic|ChatGPT Atlas|Codex|Antigravity|Antigravity IDE"
+  if [ -f "$CONF" ]; then
+    # shellcheck disable=SC1090
+    . "$CONF"
+  fi
+}
+
+say() {
+  printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG"
+}
+
+rotate_log() {
+  [ -f "$LOG" ] || return 0
+  local lines
+  lines=$(wc -l < "$LOG" 2>/dev/null | tr -d ' ')
+  if [ "${lines:-0}" -gt 2000 ]; then
+    tail -n 1000 "$LOG" > "$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
+  fi
+}
+
+clash_port_alive() {
+  /usr/bin/nc -z -w 1 "$PROXY_HOST" "$PROXY_PORT" >/dev/null 2>&1
+}
+
+notify_user() {
+  local title="$1"
+  local msg="$2"
+  local sound="${3:-Basso}"
+  /usr/bin/osascript -e "display notification \"$msg\" with title \"$title\" sound name \"$sound\"" >/dev/null 2>&1 &
+}
+
+alert_dialog_async() {
+  local title="$1"
+  local msg="$2"
+  (
+    /usr/bin/osascript -e "display dialog \"$msg\" with title \"$title\" buttons {\"知道了\"} default button 1 with icon stop giving up after 60" >/dev/null 2>&1
+  ) &
+}
+
+list_running_watched_apps() {
+  local IFS='|'
+  local app
+  for app in $WATCH_APPS; do
+    [ -n "$app" ] || continue
+    if pgrep -f "/Applications/${app}.app/Contents/" >/dev/null 2>&1; then
+      printf '%s\n' "$app"
+    fi
+  done
+}
+
+kill_watched_apps() {
+  local killed=""
+  local IFS='|'
+  local app
+  for app in $WATCH_APPS; do
+    [ -n "$app" ] || continue
+    if pgrep -f "/Applications/${app}.app/Contents/" >/dev/null 2>&1; then
+      pkill -TERM -f "/Applications/${app}.app/Contents/" >/dev/null 2>&1 || true
+      killed="${killed:+${killed}、}${app}"
+    fi
+  done
+  if [ -n "$killed" ]; then
+    sleep 1
+    for app in $WATCH_APPS; do
+      [ -n "$app" ] || continue
+      if pgrep -f "/Applications/${app}.app/Contents/" >/dev/null 2>&1; then
+        pkill -KILL -f "/Applications/${app}.app/Contents/" >/dev/null 2>&1 || true
+      fi
+    done
+  fi
+  printf '%s' "$killed"
+}
+
+load_conf
+
+case "${1:-}" in
+  --status)
+    echo "Clash 代理 (${PROXY_HOST}:${PROXY_PORT}): $(clash_port_alive && echo '在线' || echo '离线!')"
+    echo "熔断模式      : KILL_ON_DOWN=${KILL_ON_DOWN} | 间隔=${INTERVAL}s | 连续失败阈值=${FAIL_THRESHOLD}次"
+    echo "维护锁状态    : $(in_maintenance && echo '维护中（暂停熔断）' || echo '空闲')"
+    echo "已触发熔断    : $([ -f "$TRIP_FILE" ] && echo '是（等待 Clash 恢复）' || echo '否（正常守护中）')"
+    running=$(list_running_watched_apps | tr '\n' ' ' | sed 's/ *$//')
+    echo "受保护运行中  : ${running:-（当前无受监控 AI 应用在运行）}"
+    exit 0
+    ;;
+  --dry-run)
+    echo "[DRY-RUN] Clash 端口 ${PROXY_HOST}:${PROXY_PORT}: $(clash_port_alive && echo '在线' || echo '离线')"
+    running=$(list_running_watched_apps | tr '\n' ' ' | sed 's/ *$//')
+    echo "[DRY-RUN] 若此刻触发熔断，将关闭以下运行中的 AI 应用: ${running:-（无）}"
+    exit 0
+    ;;
+  --test-notify)
+    notify_user "AI 熔断守卫" "测试通知：ai-killswitch 守护正常运行中（监听 ${PROXY_HOST}:${PROXY_PORT}）" "Glass"
+    echo "已发送测试通知。"
+    exit 0
+    ;;
+esac
+
+say "ai-killswitch 启动，port=${PROXY_HOST}:${PROXY_PORT} interval=${INTERVAL}s threshold=${FAIL_THRESHOLD} kill=${KILL_ON_DOWN}"
+
+fail_count=0
+
+while :; do
+  load_conf
+
+  if in_maintenance; then
+    fail_count=0
+  elif clash_port_alive; then
+    fail_count=0
+    if [ -f "$TRIP_FILE" ]; then
+      rm -f "$TRIP_FILE" "$ALERTED_FILE"
+      say "RECOVERED -> Clash ${PROXY_HOST}:${PROXY_PORT} 已恢复在线，解除熔断状态"
+      notify_user "AI 熔断已解除" "Clash 代理 (${PROXY_PORT}) 已恢复，现在可以安全打开 AI 应用。" "Glass"
+    fi
+  else
+    fail_count=$((fail_count + 1))
+    if [ "$fail_count" -ge "$FAIL_THRESHOLD" ]; then
+      touch "$TRIP_FILE"
+
+      if [ "$KILL_ON_DOWN" = "1" ]; then
+        killed=$(kill_watched_apps)
+        if [ -n "$killed" ]; then
+          say "TRIPPED -> Clash ${PROXY_PORT} 离线，已自动熔断关闭：${killed}"
+          notify_user "⛔ Clash 已断开（防裸连熔断）" "已自动关闭：${killed}。请先恢复 Clash Verge！" "Basso"
+          if [ ! -f "$ALERTED_FILE" ]; then
+            touch "$ALERTED_FILE"
+            alert_dialog_async "AI 防裸连熔断已触发" "检测到 Clash Verge 代理端口 (${PROXY_PORT}) 已断开！\n\n为防止裸连泄露真实 IP，已自动关闭以下 AI 应用：\n${killed}\n\n请先重新启动 Clash Verge，确认恢复后再打开它们。"
+          fi
+        elif [ ! -f "$ALERTED_FILE" ]; then
+          touch "$ALERTED_FILE"
+          say "TRIPPED -> Clash ${PROXY_PORT} 离线（当前无运行中的受保护 AI 应用，已开启拦截告警）"
+          notify_user "⚠️ Clash 代理已断开" "端口 ${PROXY_PORT} 离线，熔断守卫已拦截 AI 应用启动。" "Basso"
+        fi
+      else
+        if [ ! -f "$ALERTED_FILE" ]; then
+          touch "$ALERTED_FILE"
+          running=$(list_running_watched_apps | tr '\n' ' ' | sed 's/ *$//')
+          say "ALERT_ONLY -> Clash ${PROXY_PORT} 离线，运行中 AI 应用：${running:-无}"
+          notify_user "⚠️ Clash 代理已断开" "端口 ${PROXY_PORT} 离线！请立即停止或关闭：${running:-AI 应用}" "Basso"
+          alert_dialog_async "Clash 代理已断开警告" "检测到 Clash Verge (${PROXY_PORT}) 已离线！\n当前仍在运行的 AI 应用：${running:-无}\n\n请尽快恢复 Clash 或手动关闭 AI 应用，避免裸连。"
+        fi
+      fi
+    fi
+  fi
+
+  rotate_log
+  sleep "$INTERVAL"
+done

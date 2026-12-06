@@ -1,0 +1,168 @@
+#!/bin/bash
+# ts-guard —— Tailscale / ZeroTier 与企业 VPN（aTrust）严格互斥守卫
+#
+# 核心原理：
+#   tailscaled 后台会持续解析 log.tailscale.com / controlplane.tailscale.com；
+#   若与企业零信任 VPN 同时在线，这些域名解析会经由企业隧道发往企业内网 DNS，
+#   触发企业侧 NDR 的「内网穿透」高危告警。单靠隐藏客户端图标完全无效，必须在网络层互斥。
+#
+# 工程细节：
+#   macOS launchd StartInterval 存在约 10 秒实际下限；采用常驻进程 + sleep 1s，
+#   配合 ts-state 对 aTrust 登录界面的提前捕获，将并存窗口压到 0 秒。
+#
+# 用法： ts-guard --loop     前台常驻（LaunchAgent 使用）
+#        ts-guard --once     执行一次检查
+#        ts-guard --status   仅报告状态，不执行动作
+set -u
+
+SELF_DIR=$(cd "$(dirname "$0")" && pwd -P)
+CONF="$HOME/Library/Application Support/ts-guard/config.conf"
+if [ -f "$CONF" ]; then
+  # shellcheck disable=SC1090
+  . "$CONF"
+fi
+
+: "${INTERVAL:=1}"
+: "${AUTO_UP:=0}"          # 离开企业上下文后是否自动恢复 Tailscale（ZeroTier 永不自动拉起）
+: "${OFFLINE_CONFIRM:=5}"
+: "${TS_BIN:=/Applications/Tailscale.app/Contents/MacOS/Tailscale}"
+: "${ZT_GUARD:=1}"
+: "${ZT_CTL:=/usr/local/libexec/zt-ctl}"
+
+STATE_DIR="$HOME/Library/Application Support/ts-guard"
+LOG="$HOME/Library/Logs/ts-guard/guard.log"
+FLAG="$STATE_DIR/stopped-by-guard"
+OFFCNT="$STATE_DIR/offline-count"
+ZT_WARN_TS="$STATE_DIR/zt-warn-ts"
+mkdir -p "$STATE_DIR" "$(dirname "$LOG")"
+
+say() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG"; }
+
+notify_user() {
+  local title="$1"
+  local msg="$2"
+  local sound="${3:-Basso}"
+  /usr/bin/osascript -e "display notification \"$msg\" with title \"$title\" sound name \"$sound\"" >/dev/null 2>&1 &
+}
+
+alert_dialog_async() {
+  local title="$1"
+  local msg="$2"
+  (
+    /usr/bin/osascript -e "display dialog \"$msg\" with title \"$title\" buttons {\"知道了\"} default button 1 with icon stop giving up after 60" >/dev/null 2>&1
+  ) &
+}
+
+rotate_log() {
+  [ -f "$LOG" ] || return 0
+  local lines
+  lines=$(wc -l < "$LOG" 2>/dev/null | tr -d ' ')
+  if [ "${lines:-0}" -gt 2000 ]; then
+    tail -n 1000 "$LOG" > "$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
+  fi
+}
+
+ts_running() {
+  [ -x "$TS_BIN" ] || return 1
+  local state
+  state=$("$TS_BIN" status --json 2>/dev/null \
+          | sed -n 's/.*"BackendState": *"\([A-Za-z]*\)".*/\1/p' | head -1)
+  [ "${state:-}" = "Running" ]
+}
+
+zt_running() {
+  pgrep -x zerotier-one >/dev/null 2>&1 && return 0
+  ifconfig 2>/dev/null | awk '
+    /^feth[0-9]+:/ { in_feth=1; next }
+    /^[a-zA-Z0-9]+:/ { in_feth=0 }
+    in_feth && $1 == "inet" { found=1 }
+    END { exit(found ? 0 : 1) }
+  '
+}
+
+zt_ctl_ready() {
+  [ -x "$ZT_CTL" ] && sudo -n "$ZT_CTL" status >/dev/null 2>&1
+}
+
+stop_zt_now() {
+  osascript -e 'quit app "ZeroTier"' >/dev/null 2>&1 || true
+  pkill -f "/Applications/ZeroTier.app/Contents/" >/dev/null 2>&1 || true
+
+  if [ -x "$ZT_CTL" ] && sudo -n "$ZT_CTL" stop >/dev/null 2>&1; then
+    rm -f "$ZT_WARN_TS"
+    say "CORP_ONLINE  -> zerotier stopped（已通过 zt-ctl 自动隔离并禁用自启）"
+    notify_user "已自动隔离 ZeroTier" "检测到企业网络/aTrust 在线，已自动停止 ZeroTier（防止 NDR 告警）。" "Basso"
+    return 0
+  fi
+
+  local now last
+  now=$(date +%s)
+  last=$(cat "$ZT_WARN_TS" 2>/dev/null || echo 0)
+  if [ $((now - last)) -ge 60 ]; then
+    echo "$now" > "$ZT_WARN_TS"
+    say "CORP_ONLINE  -> WARN: ZeroTier 正在运行，但未安装免密 zt-ctl，无法自动停止！请立即执行 netmode zt off"
+    notify_user "⛔ 严重告警：ZeroTier 与企业网络并存" "请立即在终端执行 netmode zt off 停止 ZeroTier！" "Basso"
+    alert_dialog_async "ZeroTier 与企业网络并存告警" "检测到企业网络 / aTrust 在线，但 ZeroTier 守护进程仍在运行！\n\n为避免触发企业 NDR 内网穿透告警，请立即在终端运行：\n  netmode zt off\n\n如需后续全自动 1 秒隔离，请运行一次：\n  guards/ts-guard/privileged/install-zt-ctl.command"
+  fi
+  return 1
+}
+
+check_corp() { "$SELF_DIR/ts-state" >/dev/null 2>&1; return $?; }
+
+cycle() {
+  if check_corp; then
+    echo 0 > "$OFFCNT"
+    if [ -x "$TS_BIN" ] && ts_running; then
+      touch "$FLAG"
+      if "$TS_BIN" down >/dev/null 2>&1; then
+        say "CORP_ONLINE  -> tailscale down（已隔离）"
+      else
+        say "CORP_ONLINE  -> tailscale down 失败，请检查 $TS_BIN"
+      fi
+    fi
+    if [ "$ZT_GUARD" = 1 ] && zt_running; then
+      stop_zt_now || true
+    fi
+  else
+    rm -f "$ZT_WARN_TS"
+    local n
+    n=$(cat "$OFFCNT" 2>/dev/null || echo 0)
+    n=$(( n + 1 )); echo "$n" > "$OFFCNT"
+    if [ -x "$TS_BIN" ] && [ -f "$FLAG" ] && [ "$AUTO_UP" = 1 ] && [ "$n" -ge "$OFFLINE_CONFIRM" ]; then
+      if ! ts_running; then
+        if "$TS_BIN" up >/dev/null 2>&1; then
+          say "CORP_OFFLINE -> tailscale up（已恢复）"
+        else
+          say "CORP_OFFLINE -> tailscale up 失败"
+        fi
+      fi
+      rm -f "$FLAG"
+    fi
+  fi
+  rotate_log
+}
+
+case "${1:-}" in
+  --status)
+    "$SELF_DIR/ts-state" --why
+    echo -n "tailscale 运行状态: "
+    if ts_running; then echo "Running（若上面是 CORP_ONLINE，则此刻处于违规并存状态）"; else echo "Stopped"; fi
+    echo -n "zerotier  运行状态: "
+    if zt_running; then echo "Running（若上面是 CORP_ONLINE，则此刻处于违规并存状态）"; else echo "Stopped"; fi
+    echo -n "zerotier  自动隔离: "
+    if zt_ctl_ready; then echo "已武装（$ZT_CTL 免密可用，上线即 1 秒停）"; else echo "未武装（仅弹窗提醒；运行 install-zt-ctl.command 后升级为全自动停）"; fi
+    ;;
+  --once)
+    cycle
+    ;;
+  --loop|"")
+    say "ts-guard 启动，interval=${INTERVAL}s"
+    while :; do
+      cycle
+      sleep "$INTERVAL"
+    done
+    ;;
+  *)
+    cycle
+    ;;
+esac

@@ -1,0 +1,345 @@
+#!/bin/bash
+# clash-watchdog —— Clash Verge 休眠唤醒 / 切网卡死自动体检与无感自愈守卫
+#
+# 设计原则：
+#   1. 轻量常驻（15s 巡检），自动识别「休眠唤醒」与「默认网关/Wi-Fi 变化」立即触发体检；
+#   2. 尊重用户意图：Clash Verge 未运行时绝不擅自拉起；底层物理网络不通时绝不瞎重启；
+#   3. 两级自愈（先软后硬）：
+#      - Level 1（0ms 无感）：通过 Mihomo Unix Socket 清理休眠前残留连接 + 触发策略组测活；
+#      - Level 2（受保护重启）：持有 ai-killswitch 30s TTL 维护锁优雅重启 Clash Verge，不误杀 AI 应用；
+#   4. 绝不自动切换至机场节点（保护 AI 独享 IP 纯净度）；自带 3 分钟冷却防重启风暴；
+#   5. 零 sudo、不碰企业 VPN 或系统防火墙。
+#
+# 用法：
+#   clash-watchdog --loop       常驻守护模式（LaunchAgent 使用）
+#   clash-watchdog --status     查看当前守卫与链路健康状态
+#   clash-watchdog --check      立即执行一次体检（必要时自动自愈）
+#   clash-watchdog --heal       强制执行一次两级自愈演练（先软清连接，不通再重启）
+set -u
+
+UID_NUM="$(id -u)"
+STATE_DIR="$HOME/Library/Application Support/clash-watchdog"
+CONF="$STATE_DIR/config.conf"
+LOG="$HOME/Library/Logs/clash-watchdog/guard.log"
+KS_LOCK="$HOME/Library/Application Support/ai-killswitch/maintenance.lock"
+SOCK="/var/run/clash-verge-service/users/${UID_NUM}/verge-mihomo.sock"
+APP_BIN="/Applications/Clash Verge.app/Contents/MacOS/clash-verge"
+CV_DIR="$HOME/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev"
+RUNTIME_YAML="$CV_DIR/clash-verge.yaml"
+
+mkdir -p "$STATE_DIR" "$(dirname "$LOG")"
+
+load_conf() {
+  INTERVAL=15
+  PROXY_PORT=7897
+  FAIL_CONFIRM=2
+  COOLDOWN_SEC=180
+  MAX_CONSECUTIVE_RESTARTS=2
+  BACKOFF_SEC=900
+  SLEEP_JUMP_SEC=45
+  PROXY_SERVER_IP=""
+  PROXY_SERVER_HEALTH_PORT=2096
+  HEALTH_GROUP="AUTO-自动切换"
+  NOTIFY_ON_HEAL=1
+  if [ -f "$CONF" ]; then
+    # shellcheck disable=SC1090
+    . "$CONF"
+  fi
+}
+
+say() {
+  printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG"
+}
+
+rotate_log() {
+  [ -f "$LOG" ] || return 0
+  local lines
+  lines=$(wc -l < "$LOG" 2>/dev/null | tr -d ' ')
+  if [ "${lines:-0}" -gt 2000 ]; then
+    tail -n 1000 "$LOG" > "$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
+  fi
+}
+
+notify_user() {
+  local title="$1"
+  local msg="$2"
+  local sound="${3:-Glass}"
+  [ "${NOTIFY_ON_HEAL:-1}" = "1" ] || return 0
+  /usr/bin/osascript -e "display notification \"$msg\" with title \"$title\" sound name \"$sound\"" >/dev/null 2>&1 &
+}
+
+clash_app_running() {
+  pgrep -f "$APP_BIN" >/dev/null 2>&1
+}
+
+proxy_port_open() {
+  /usr/bin/nc -z -w 1 127.0.0.1 "$PROXY_PORT" >/dev/null 2>&1
+}
+
+default_iface() {
+  route -n get default 2>/dev/null | awk '/interface:/{print $2; exit}'
+}
+
+default_gateway() {
+  route -n get default 2>/dev/null | awk '/gateway:/{print $2; exit}'
+}
+
+net_signature() {
+  local iface gw ip
+  iface=$(default_iface)
+  gw=$(default_gateway)
+  ip=""
+  [ -n "$iface" ] && ip=$(ipconfig getifaddr "$iface" 2>/dev/null || true)
+  printf '%s|%s|%s' "$iface" "$gw" "$ip"
+}
+
+# 若未手动指定 PROXY_SERVER_IP，自动从当前 Clash 运行态配置读取首个代理节点服务器地址
+resolve_server_ip() {
+  if [ -n "${PROXY_SERVER_IP:-}" ]; then
+    printf '%s' "$PROXY_SERVER_IP"
+    return 0
+  fi
+  [ -r "$RUNTIME_YAML" ] || return 0
+  python3 - "$RUNTIME_YAML" 2>/dev/null <<'PYEOF'
+import sys, yaml
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    c = yaml.safe_load(f) or {}
+for p in c.get("proxies") or []:
+    srv = (p or {}).get("server")
+    if srv:
+        print(srv)
+        break
+PYEOF
+}
+
+# 底层物理网络是否通（绑定物理网卡直连国内站点或自建服务器，绝不走 TUN）
+physical_net_ok() {
+  local iface code srv
+  iface=$(default_iface)
+  [ -n "$iface" ] || return 1
+  code=$(curl --interface "$iface" -s -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 4 https://www.baidu.com 2>/dev/null || true)
+  [ "$code" = "200" ] || [ "$code" = "301" ] || [ "$code" = "302" ] && return 0
+  srv=$(resolve_server_ip)
+  if [ -n "$srv" ]; then
+    code=$(curl --interface "$iface" -s -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 4 "https://${srv}:${PROXY_SERVER_HEALTH_PORT}/" 2>/dev/null || true)
+    [ "$code" = "404" ] || [ "$code" = "200" ] && return 0
+  fi
+  return 1
+}
+
+# 代理端到端可用性探测（经本地 SOCKS5H，远端 DNS 解析）
+proxy_e2e_ok() {
+  local code
+  code=$(curl --proxy "socks5h://127.0.0.1:${PROXY_PORT}" -s -o /dev/null -w '%{http_code}' --connect-timeout 4 --max-time 6 https://www.gstatic.com/generate_204 2>/dev/null || true)
+  [ "$code" = "204" ]
+}
+
+# Level 1：无感软修复（清理休眠前残留 TCP/TUN 连接 + 动态触发主策略组测活）
+soft_heal() {
+  [ -S "$SOCK" ] || return 1
+  say "HEAL_L1 -> 清理 Mihomo 陈旧连接并触发节点测活"
+  curl --unix-socket "$SOCK" -s -o /dev/null --max-time 3 -X DELETE http://localhost/connections 2>/dev/null || true
+  local encoded_group
+  encoded_group=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$HEALTH_GROUP" 2>/dev/null || true)
+  if [ -n "$encoded_group" ]; then
+    curl --unix-socket "$SOCK" -s -o /dev/null --max-time 6 \
+      "http://localhost/group/${encoded_group}/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=4000" 2>/dev/null || true
+  fi
+  sleep 2
+  proxy_e2e_ok
+}
+
+# Level 2：带 ai-killswitch 维护锁的优雅重启 Clash Verge
+hard_restart_clash() {
+  say "HEAL_L2 -> 软修复未恢复，持有维护锁优雅重启 Clash Verge"
+  mkdir -p "$(dirname "$KS_LOCK")"
+  touch "$KS_LOCK"
+
+  /usr/bin/osascript -e 'quit app "Clash Verge"' >/dev/null 2>&1 || true
+  for _ in 1 2 3 4 5 6; do
+    clash_app_running || break
+    touch "$KS_LOCK"
+    sleep 1
+  done
+  pkill -f "$APP_BIN" >/dev/null 2>&1 || true
+  sleep 1
+  touch "$KS_LOCK"
+
+  open -a "Clash Verge"
+  local stable=0 i
+  for i in $(seq 1 20); do
+    touch "$KS_LOCK"
+    if proxy_port_open && [ -S "$SOCK" ]; then
+      stable=$((stable + 1))
+      [ "$stable" -ge 3 ] && break
+    else
+      stable=0
+    fi
+    sleep 1
+  done
+
+  rm -f "$KS_LOCK"
+  sleep 2
+  proxy_e2e_ok
+}
+
+run_check_and_heal() {
+  local reason="${1:-periodic}"
+
+  if ! clash_app_running; then
+    [ "$reason" = "manual" ] && echo "Clash Verge 当前未运行，跳过自愈（尊重手动关闭状态）。"
+    return 0
+  fi
+
+  if proxy_port_open && proxy_e2e_ok; then
+    [ "$reason" = "manual" ] && echo "[OK] 代理端到端正常 (${PROXY_PORT} -> gstatic 204)"
+    return 0
+  fi
+
+  # 首次失败，确认物理底层有网再二次复检
+  if ! physical_net_ok; then
+    say "SKIP (${reason}) -> 底层物理网络不通（无 Wi-Fi/热点），不重启 Clash"
+    [ "$reason" = "manual" ] && echo "[INFO] 底层物理网络不通，跳过重启。"
+    return 0
+  fi
+
+  local fail=1
+  while [ "$fail" -lt "$FAIL_CONFIRM" ]; do
+    sleep 4
+    if proxy_port_open && proxy_e2e_ok; then
+      [ "$reason" = "manual" ] && echo "[OK] 复检已恢复正常"
+      return 0
+    fi
+    fail=$((fail + 1))
+  done
+
+  say "DETECT (${reason}) -> 底层物理网络正常，但代理 ${PROXY_PORT} 连续 ${FAIL_CONFIRM} 次探测失败，启动自动自愈"
+
+  # Level 1：先软修复（零断线）
+  if soft_heal; then
+    say "RECOVERED_L1 (${reason}) -> 清理陈旧连接后无感恢复！"
+    notify_user "代理已自动恢复" "检测到网络切换后连接卡住，已无感清理并恢复正常。" "Glass"
+    [ "$reason" = "manual" ] && echo "[OK] Level 1 软修复成功（已无感恢复）"
+    return 0
+  fi
+
+  # 冷却与防风暴检查（仅对 Level 2 重启生效）
+  local now last_ts consec=0
+  now=$(date +%s)
+  last_ts=$(cat "$STATE_DIR/last_restart_ts" 2>/dev/null || echo 0)
+  consec=$(cat "$STATE_DIR/consec_restarts" 2>/dev/null || echo 0)
+
+  if [ "$reason" != "manual" ]; then
+    if [ "$consec" -ge "$MAX_CONSECUTIVE_RESTARTS" ] && [ $((now - last_ts)) -lt "$BACKOFF_SEC" ]; then
+      say "BACKOFF -> 已连续重启 ${consec} 次仍未恢复，退避中（剩余 $((BACKOFF_SEC - (now - last_ts)))s）"
+      return 1
+    fi
+    if [ $((now - last_ts)) -lt "$COOLDOWN_SEC" ]; then
+      say "COOLDOWN -> 距离上次重启不足 ${COOLDOWN_SEC}s，暂不重复重启"
+      return 1
+    fi
+  fi
+
+  echo "$now" > "$STATE_DIR/last_restart_ts"
+  echo $((consec + 1)) > "$STATE_DIR/consec_restarts"
+
+  # Level 2：受保护重启 Clash Verge
+  if hard_restart_clash; then
+    echo 0 > "$STATE_DIR/consec_restarts"
+    say "RECOVERED_L2 (${reason}) -> 优雅重启 Clash Verge 后代理完全恢复！"
+    notify_user "代理已自动恢复" "检测到休眠/切网后代理卡死，已自动重启 Clash Verge 并恢复通畅。" "Glass"
+    [ "$reason" = "manual" ] && echo "[OK] Level 2 重启 Clash Verge 后恢复成功"
+    return 0
+  fi
+
+  # 重启仍失败：排查是不是服务端本身不可达
+  local iface srv srv_code
+  iface=$(default_iface)
+  srv=$(resolve_server_ip)
+  if [ -n "$srv" ]; then
+    srv_code=$(curl --interface "$iface" -s -o /dev/null -w '%{http_code}' --connect-timeout 4 --max-time 6 "https://${srv}:${PROXY_SERVER_HEALTH_PORT}/" 2>/dev/null || true)
+    if [ "$srv_code" != "404" ] && [ "$srv_code" != "200" ]; then
+      say "FAIL_SERVER -> 重启后仍不通，且直连 ${srv}:${PROXY_SERVER_HEALTH_PORT} 返回 ${srv_code:-000}（疑似服务器/线路问题）"
+      notify_user "⚠️ 代理自动恢复失败" "本机重启后仍不通，服务器 ${srv} 直连异常（${srv_code:-超时}），请检查节点状态。" "Basso"
+    else
+      say "FAIL_LOCAL -> 服务器 ${srv}:${PROXY_SERVER_HEALTH_PORT} 直连正常(${srv_code})，但代理仍不通，请运行 netmode audit 排查"
+      notify_user "⚠️ 代理自动恢复失败" "服务器直连正常，但本机代理仍异常，请在终端运行 netmode audit 查看。" "Basso"
+    fi
+  else
+    say "FAIL_LOCAL -> 重启后仍不通，请运行 netmode audit 排查"
+    notify_user "⚠️ 代理自动恢复失败" "本机重启后代理仍异常，请在终端运行 netmode audit 查看。" "Basso"
+  fi
+  [ "$reason" = "manual" ] && echo "[FAIL] 自动自愈未恢复，请运行 netmode audit 检查。"
+  return 1
+}
+
+load_conf
+
+case "${1:-}" in
+  --status)
+    echo "clash-watchdog 进程 : $(pgrep -f 'clash-watchdog --loop' >/dev/null 2>&1 && echo '在线运行中' || echo '未运行')"
+    echo "Clash Verge 应用    : $(clash_app_running && echo '运行中' || echo '未运行')"
+    echo "代理端口 ${PROXY_PORT}       : $(proxy_port_open && echo '监听中' || echo '离线')"
+    echo "当前物理网络签名    : $(net_signature)"
+    echo "自动识别服务器地址  : $(resolve_server_ip || echo '未检测到')"
+    echo "端到端连通 (204)    : $(proxy_e2e_ok && echo '正常 (204)' || echo '异常!')"
+    echo "最近 5 条自愈日志   :"
+    tail -n 5 "$LOG" 2>/dev/null | sed 's/^/  /' || echo "  （暂无日志）"
+    exit 0
+    ;;
+  --check)
+    run_check_and_heal "manual"
+    exit $?
+    ;;
+  --heal)
+    if soft_heal; then
+      echo "[OK] Level 1 软修复（清连接 + 测活）完成，代理正常 (204)"
+      exit 0
+    fi
+    run_check_and_heal "manual"
+    exit $?
+    ;;
+esac
+
+say "==== clash-watchdog 启动 (interval=${INTERVAL}s, server=$(resolve_server_ip || echo auto)) ===="
+echo 0 > "$STATE_DIR/consec_restarts"
+
+prev_ts=$(date +%s)
+prev_sig=$(net_signature)
+tick=0
+
+while :; do
+  load_conf
+  now=$(date +%s)
+  sig=$(net_signature)
+  reason=""
+
+  # 1. 检测休眠唤醒（墙钟跳变超过 SLEEP_JUMP_SEC）
+  if [ $((now - prev_ts)) -ge "$SLEEP_JUMP_SEC" ]; then
+    say "EVENT -> 检测到休眠唤醒（时间间隔 $((now - prev_ts))s），等待 5s 稳定后体检"
+    sleep 5
+    sig=$(net_signature)
+    reason="wake"
+  # 2. 检测 Wi-Fi / 热点 / 默认网关切换
+  elif [ -n "$sig" ] && [ "$sig" != "$prev_sig" ]; then
+    say "EVENT -> 检测到网络切换 (${prev_sig:-none} -> ${sig})，等待 6s 后体检"
+    sleep 6
+    reason="netchange"
+  # 3. 常规每 2 个周期（约 30s）做一次轻探活
+  elif [ $((tick % 2)) -eq 0 ]; then
+    reason="periodic"
+  fi
+
+  prev_ts=$(date +%s)
+  prev_sig="$sig"
+  tick=$((tick + 1))
+
+  if [ -n "$reason" ]; then
+    if run_check_and_heal "$reason"; then
+      echo 0 > "$STATE_DIR/consec_restarts"
+    fi
+  fi
+
+  rotate_log
+  sleep "$INTERVAL"
+done

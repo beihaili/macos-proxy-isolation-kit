@@ -1,0 +1,10 @@
+.DS_Store
+*.local
+*.bak
+*.log
+*.conf
+!*.example.conf
+*.env
+!*.example.env
+Script.js
+!Script.example.js
